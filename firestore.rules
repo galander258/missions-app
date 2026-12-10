@@ -1,0 +1,109 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function crew(crewId) { return get(/databases/$(database)/documents/crews/$(crewId)).data; }
+    function isMember(crewId) { return signedIn() && me() in crew(crewId).members; }
+    function onlyChanges(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    // Crew names may be encrypted, which makes them longer.
+    function validName(n) { return n is string && n.size() > 0 && n.size() <= 400; }
+
+    // Private part of your profile (which crews you're in, your quick picks & rewards): only you.
+    match /users/{uid} {
+      allow read, write: if signedIn() && me() == uid;
+    }
+
+    // Public part: display name + portrait version. Readable by id (crew-mates), never listable.
+    match /profiles/{uid} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update: if signedIn() && me() == uid
+        && request.resource.data.keys().hasOnly(['name', 'pv'])
+        && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() <= 40));
+    }
+    match /portraits/{uid} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update: if signedIn() && me() == uid
+        && request.resource.data.keys().hasOnly(['img'])
+        && request.resource.data.img is string && request.resource.data.img.size() < 400000;
+    }
+
+    // Crews: private groups. The crew id is a long random code that doubles as the invite.
+    match /crews/{crewId} {
+      allow get: if signedIn() && me() in resource.data.members;   // only members can read a crew
+      allow list: if false;                                         // nobody can browse crews
+      allow create: if signedIn()
+        && request.resource.data.members == [me()]
+        && validName(request.resource.data.name);
+      allow update: if signedIn() && (
+        // Join with an invite: add exactly yourself (max 25 people).
+        ( !(me() in resource.data.members)
+          && resource.data.members.size() < 25
+          && request.resource.data.members == resource.data.members.concat([me()])
+          && onlyChanges(['members']) )
+        ||
+        // Leave: remove exactly yourself.
+        ( me() in resource.data.members
+          && !(me() in request.resource.data.members)
+          && request.resource.data.members.size() == resource.data.members.size() - 1
+          && resource.data.members.hasAll(request.resource.data.members)
+          && onlyChanges(['members']) )
+        ||
+        // Rename / recolour / switch on encryption (once: the key id can't be swapped afterwards).
+        ( me() in resource.data.members
+          && validName(request.resource.data.name)
+          && onlyChanges(['name', 'e2e', 'color'])
+          && (!('color' in request.resource.data) || (request.resource.data.color is int && request.resource.data.color >= 0 && request.resource.data.color < 8))
+          && (!('e2e' in resource.data) || request.resource.data.e2e == resource.data.e2e) )
+        ||
+        // Running totals and earned achievements.
+        ( me() in resource.data.members
+          && onlyChanges(['stats', 'statsV', 'ach']) )
+      );
+
+      // Missions are only visible to members of this crew.
+      match /missions/{missionId} {
+        allow read, update, delete: if isMember(crewId);
+        allow create: if isMember(crewId)
+          && request.resource.data.giverUid == me()
+          && (request.resource.data.assigneeUid == null                       // bounty: anyone can claim
+              || request.resource.data.assigneeUid in crew(crewId).members);
+      }
+
+      // Key handover: each member phone posts its PUBLIC key here; a member whose phone has the crew key
+      // leaves it, encrypted for that phone, in `key`. The server never sees a usable key.
+      match /locks/{lockId} {
+        allow read: if isMember(crewId);
+        allow create: if isMember(crewId) && request.resource.data.uid == me()
+          && lockId.matches(me() + '_.*') && request.resource.data.pub is string;
+        allow update: if isMember(crewId) && onlyChanges(['key', 'kid', 'by']) && request.resource.data.by == me();
+        allow delete: if signedIn() && resource.data.uid == me();
+      }
+
+      // Shop: things members offer, priced in RP. Only the seller can change or remove an offer.
+      match /shop/{itemId} {
+        allow read: if isMember(crewId);
+        allow create: if isMember(crewId) && request.resource.data.sellerUid == me()
+          && request.resource.data.price is int && request.resource.data.price > 0;
+        allow update, delete: if isMember(crewId) && resource.data.sellerUid == me();
+      }
+
+      // Purchases: you can only buy for yourself, from someone else. Seller or buyer can mark it delivered
+      // (or encrypt its title).
+      match /purchases/{buyId} {
+        allow read: if isMember(crewId);
+        allow create: if isMember(crewId)
+          && request.resource.data.buyerUid == me()
+          && request.resource.data.sellerUid != me()
+          && request.resource.data.sellerUid in crew(crewId).members
+          && request.resource.data.state == 'bought';
+        allow update: if isMember(crewId)
+          && me() in [resource.data.sellerUid, resource.data.buyerUid]
+          && ( (onlyChanges(['state', 'deliveredAt']) && request.resource.data.state == 'delivered')
+               || onlyChanges(['title']) );
+      }
+    }
+  }
+}

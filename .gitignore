@@ -1,0 +1,25 @@
+# Firebase tooling
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+
+# Node / tools
+node_modules/
+npm-debug.log*
+
+# Secrets (never commit these)
+.env
+.env.*
+*service-account*.json
+*-adminsdk-*.json
+
+# Personal files, not part of the app
+screenshots/
+*.zip
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
